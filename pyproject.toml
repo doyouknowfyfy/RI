@@ -1,0 +1,16 @@
+[build-system]
+requires = ["setuptools>=64"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "dann-ri"
+version = "0.1.0"
+description = "Domain-adversarial (DANN) regression for reject inference: approved -> rejected population"
+requires-python = ">=3.9"
+dependencies = ["torch>=2.1", "numpy>=1.24", "pandas>=2.0", "scikit-learn>=1.3", "optuna>=3.4", "matplotlib>=3.7"]
+
+[tool.setuptools]
+packages = ["dann_ri"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
