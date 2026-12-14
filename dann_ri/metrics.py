@@ -28,8 +28,8 @@ def mean_tweedie_deviance(y_true: np.ndarray, y_pred: np.ndarray, power: float) 
 
 
 def safe_auc(labels: np.ndarray, scores: np.ndarray) -> float:
-    labels = np.asarray(labels)
-    if labels.size == 0 or np.unique(labels).size < 2:
+    labels, scores = np.asarray(labels), np.asarray(scores, dtype=float)
+    if labels.size == 0 or np.unique(labels).size < 2 or not np.isfinite(scores).all():
         return float("nan")
     return float(roc_auc_score(labels, scores))
 

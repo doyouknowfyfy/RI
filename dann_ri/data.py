@@ -76,7 +76,7 @@ class TabularPreprocessor:
             self.mean_[c] = float(x.mean())
             std = float(x.std(ddof=0))
             self.std_[c] = std if std > 1e-12 else 1.0
-            if self.add_missing_indicators and df[c].isna().any():
+            if self.add_missing_indicators and pd.to_numeric(df[c], errors="coerce").isna().any():
                 self.missing_indicator_cols_.append(c)
 
         self.categories_: Dict[str, List[str]] = {}
@@ -110,7 +110,9 @@ class TabularPreprocessor:
                 num[:, j] = ((x - self.mean_[c]) / self.std_[c]).to_numpy(np.float32)
             blocks.append(num)
         if self.missing_indicator_cols_:
-            blocks.append(df[self.missing_indicator_cols_].isna().to_numpy(np.float32))
+            # same coercion as the numeric block, so placeholders like "n/a" count as missing
+            blocks.append(np.column_stack([pd.to_numeric(df[c], errors="coerce").isna().to_numpy(np.float32)
+                                           for c in self.missing_indicator_cols_]))
         for c in self.categorical_cols:
             levels = self.categories_[c]
             s = self._cat_series(df[c])
@@ -143,7 +145,16 @@ class TabularPreprocessor:
 
     @staticmethod
     def _cat_series(s: pd.Series) -> pd.Series:
-        return s.astype("object").where(s.notna(), MISSING).astype(str)
+        """String labels that do not depend on dtype: 2, 2.0 and "2" all become "2"."""
+        def norm(v):
+            if pd.isna(v):
+                return MISSING
+            if isinstance(v, (bool, np.bool_)):
+                return str(bool(v))
+            if isinstance(v, (int, float, np.integer, np.floating)) and float(v).is_integer():
+                return str(int(v))
+            return str(v)
+        return s.astype("object").map(norm).astype(str)
 
     def _check_columns(self, df: pd.DataFrame) -> None:
         missing = [c for c in self.numeric_cols + self.categorical_cols if c not in df.columns]
@@ -257,9 +268,9 @@ class TensorBatcher:
     """Mini-batch iterator over in-memory tensors.
 
     For tabular data this is much faster than ``torch.utils.data.DataLoader``
-    (no per-row ``__getitem__``). If the tensors already live on the GPU, each
-    batch is a GPU slice; otherwise batches are moved to ``device`` with
-    ``non_blocking=True`` (tensors are pinned for that).
+    (no per-row ``__getitem__``). If the tensors already live on the GPU
+    (``data_on_device=True``, recommended) each batch is a GPU gather with no
+    host-device copy; otherwise each gathered CPU batch is copied to ``device``.
     """
 
     def __init__(self, *tensors: torch.Tensor, batch_size: int, shuffle: bool,
@@ -271,8 +282,6 @@ class TensorBatcher:
         if n == 0:
             raise ValueError("cannot batch an empty tensor")
         self.device = device if device is not None else tensors[0].device
-        if self.device.type == "cuda" and tensors[0].device.type == "cpu":
-            tensors = tuple(t.pin_memory() for t in tensors)
         self.tensors = tensors
         self.n = n
         self.batch_size = min(batch_size, n)
@@ -295,7 +304,7 @@ class TensorBatcher:
             else:
                 batch = tuple(t[idx[sl]] for t in self.tensors)
             if batch[0].device != self.device:
-                batch = tuple(t.to(self.device, non_blocking=True) for t in batch)
+                batch = tuple(t.to(self.device) for t in batch)
             yield batch
 
 

@@ -37,6 +37,21 @@ from .utils import describe_device, detach_file_handlers, get_logger, resolve_de
 PathLike = Union[str, Path]
 
 
+class TrainingDivergedError(RuntimeError):
+    """Raised when training produced non-finite losses/weights before any usable epoch."""
+
+
+def balanced_domain_bce(logits: torch.Tensor, n_source: int) -> torch.Tensor:
+    """0.5 * (BCE on source rows [label 0] + BCE on target rows [label 1]).
+
+    Equal to the plain mean when the batch is 50/50 (the paper's set-up) and
+    stays balanced when the rejected set is smaller than ``batch_size``.
+    """
+    ls, lt = logits[:n_source].float(), logits[n_source:].float()
+    return 0.5 * (F.binary_cross_entropy_with_logits(ls, torch.zeros_like(ls))
+                  + F.binary_cross_entropy_with_logits(lt, torch.ones_like(lt)))
+
+
 def dann_lambda(p: float, lambda_max: float, gamma: float, schedule: str = "dann") -> float:
     if schedule == "constant":
         return float(lambda_max)
@@ -69,6 +84,7 @@ class DANNTrainer:
         self.target_scale = target_scale
         self.device = resolve_device(config.device)
         self.loss_fn = RegressionLoss(config.loss, config.tweedie_power)
+        set_seed(config.seed)            # seeds the weight initialisation (reproducible runs / trials)
         self.model = self._build_model().to(self.device)
         self.history: pd.DataFrame = pd.DataFrame()
         self.best_epoch: Optional[int] = None
@@ -169,7 +185,7 @@ class DANNTrainer:
         global_step = 0
         rows: List[Dict[str, float]] = []
         self.best_score, self.best_epoch, best_state = float("inf"), None, None
-        bad_epochs = 0
+        bad_epochs, patience_ref = 0, float("inf")
         self.stopped_early = self.diverged = False
 
         logger.info(f"device={describe_device(self.device)} | loss={c.loss}"
@@ -181,7 +197,7 @@ class DANNTrainer:
         for epoch in range(1, c.max_epochs + 1):
             t0 = time.time()
             self.model.train()
-            sums = {"task": 0.0, "domain": 0.0, "dom_correct": 0.0, "n_s": 0, "n_d": 0}
+            sums = {"task": 0.0, "domain": 0.0, "dom_bal_acc": 0.0, "n_s": 0, "n_steps": 0}
             lam = lr = float("nan")
             for batch in src_batcher:
                 xs, ys = batch[0], batch[1]
@@ -193,11 +209,10 @@ class DANNTrainer:
                 for g in optimizer.param_groups:
                     g["lr"] = lr * g["lr_mult"]
 
+                n_s = xs.shape[0]
                 raw, d_logits = self.model(xs, xt, lam)
                 task_loss = self.loss_fn(raw, ys, ws)
-                d_labels = torch.cat([torch.zeros(xs.shape[0], device=self.device),
-                                      torch.ones(xt.shape[0], device=self.device)])
-                domain_loss = F.binary_cross_entropy_with_logits(d_logits.float(), d_labels)
+                domain_loss = balanced_domain_bce(d_logits, n_s)
                 loss = task_loss + domain_loss   # GRL turns the domain term adversarial for G_f
 
                 optimizer.zero_grad(set_to_none=True)
@@ -207,24 +222,26 @@ class DANNTrainer:
                 optimizer.step()
                 global_step += 1
 
-                with torch.no_grad():
-                    sums["task"] += task_loss.detach() * xs.shape[0]
-                    sums["domain"] += domain_loss.detach() * d_labels.shape[0]
-                    sums["dom_correct"] += ((d_logits.detach() > 0).float() == d_labels).sum()
-                    sums["n_s"] += xs.shape[0]
-                    sums["n_d"] += d_labels.shape[0]
+                with torch.no_grad():   # accumulated on the device: one host sync per epoch
+                    d = d_logits.detach()
+                    sums["task"] += task_loss.detach() * n_s
+                    sums["domain"] += domain_loss.detach()
+                    sums["dom_bal_acc"] += 0.5 * ((d[:n_s] <= 0).float().mean() + (d[n_s:] > 0).float().mean())
+                    sums["n_s"] += n_s
+                    sums["n_steps"] += 1
 
             row: Dict[str, float] = {
                 "epoch": epoch,
                 "lambda": lam,
                 "lr": lr,
                 "train_task_loss": float(sums["task"]) / sums["n_s"],
-                "train_domain_loss": float(sums["domain"]) / sums["n_d"],
-                "train_domain_acc": float(sums["dom_correct"]) / sums["n_d"],
+                "train_domain_loss": float(sums["domain"]) / sums["n_steps"],
+                "train_domain_acc": float(sums["dom_bal_acc"]) / sums["n_steps"],   # class-balanced
             }
-            if not math.isfinite(row["train_task_loss"]) or not math.isfinite(row["train_domain_loss"]):
+            weights_ok = all(bool(torch.isfinite(p).all()) for p in self.model.parameters())
+            if not (weights_ok and math.isfinite(row["train_task_loss"]) and math.isfinite(row["train_domain_loss"])):
                 self.diverged = True
-                logger.warning(f"epoch {epoch}: non-finite training loss -> stopping (diverged). "
+                logger.warning(f"epoch {epoch}: non-finite training loss or weights -> stopping (diverged). "
                                "Try a lower lr / lambda_max or a tweedie power closer to 2.")
                 rows.append(row)
                 break
@@ -241,14 +258,18 @@ class DANNTrainer:
             row["epoch_time_s"] = time.time() - t0
 
             # ---- model selection / early stopping on the monitored validation metric
+            # best model = lowest score ever seen (strict <); min_delta only decides whether the
+            # improvement is large enough to reset the patience counter.
             score = row[c.monitor]
             eligible = epoch >= c.min_epochs
-            improved = (eligible and math.isfinite(score)
-                        and score < self.best_score - c.early_stopping_min_delta)
+            finite = math.isfinite(score)
+            improved = eligible and finite and score < self.best_score
+            significant = improved and score < patience_ref - c.early_stopping_min_delta
             if improved:
                 self.best_score, self.best_epoch = score, epoch
                 best_state = copy.deepcopy({k: v.detach().cpu() for k, v in self.model.state_dict().items()})
-                bad_epochs = 0
+            if significant:
+                patience_ref, bad_epochs = score, 0
             elif eligible:
                 bad_epochs += 1
             row["is_best"] = bool(improved)
@@ -287,8 +308,12 @@ class DANNTrainer:
         if best_state is not None:
             self.model.load_state_dict(best_state)
             logger.info(f"restored best model from epoch {self.best_epoch} ({c.monitor}={self.best_score:.4f})")
+        elif self.diverged:
+            detach_file_handlers(logger)
+            raise TrainingDivergedError("training diverged before any eligible epoch; no usable model "
+                                        "(lower lr / lambda_max, or reduce min_epochs)")
         else:
-            logger.warning("no eligible epoch improved the monitored metric; keeping the last weights")
+            logger.warning("no eligible epoch had a finite monitored metric; keeping the last weights")
         detach_file_handlers(logger)
         return self.history
 
@@ -336,9 +361,7 @@ class DANNTrainer:
         raw_s, d_s = self._raw_and_domain(data.X_source)
         raw_t, d_t = self._raw_and_domain(data.X_target)
         # class-balanced BCE so the number does not depend on the approved/rejected ratio
-        bce_s = F.binary_cross_entropy_with_logits(d_s, torch.zeros_like(d_s))
-        bce_t = F.binary_cross_entropy_with_logits(d_t, torch.ones_like(d_t))
-        out["val_domain_loss"] = float(0.5 * (bce_s + bce_t))
+        out["val_domain_loss"] = float(balanced_domain_bce(torch.cat([d_s, d_t]), len(d_s)))
         labels = np.r_[np.zeros(len(d_s)), np.ones(len(d_t))]
         out["val_domain_auc"] = safe_auc(labels, torch.cat([d_s, d_t]).cpu().numpy())
         out["val_pred_mean_rejected"] = float(self._to_balance(raw_t).mean())

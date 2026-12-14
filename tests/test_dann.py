@@ -9,7 +9,7 @@ import pandas as pd
 import pytest
 import torch
 
-from dann_ri import (DANNConfig, DANNTrainer, DensityRatioModel, TabularPreprocessor, dann_lambda, dann_lr,
+from dann_ri import (DANNConfig, DANNTrainer, DensityRatioModel, DomainData, TabularPreprocessor, dann_lambda, dann_lr,
                      domain_leakage_report, grad_reverse, make_domain_data, mean_tweedie_deviance,
                      tweedie_deviance_from_log_mu)
 from dann_ri.losses import RegressionLoss
@@ -204,3 +204,86 @@ def test_tuning_smoke(domain_data, tmp_path):
     assert (tmp_path / "trials.csv").exists() and (tmp_path / "best_trial.json").exists()
     cfg = best_config_from_study(study, max_epochs=5)
     assert cfg.max_epochs == 5 and cfg.loss in ("mse", "tweedie")
+
+
+# ------------------------------------------------- regression tests for review fixes
+def test_seed_makes_runs_reproducible(domain_data):
+    dtr, dva, _ = domain_data
+    cfg = DANNConfig(max_epochs=2, batch_size=64, device="cpu", verbose=False, seed=7)
+    torch.manual_seed(123)                         # disturb the global RNG between the two runs
+    a = DANNTrainer(cfg, dtr.n_features); a.fit(dtr, dva)
+    torch.manual_seed(999)
+    b = DANNTrainer(cfg, dtr.n_features); b.fit(dtr, dva)
+    np.testing.assert_allclose(a.predict(dva.X_target), b.predict(dva.X_target), rtol=1e-5)
+
+
+def test_numpy_scalars_in_config_round_trip(domain_data, tmp_path):
+    dtr, dva, _ = domain_data
+    cfg = DANNConfig(lr=np.float64(1e-3), batch_size=np.int64(64), tweedie_power=np.float64(1.4), loss="tweedie",
+                     max_epochs=1, device="cpu", verbose=False)
+    assert type(cfg.lr) is float and type(cfg.batch_size) is int
+    DANNTrainer(cfg, dtr.n_features, tmp_path).fit(dtr, dva)
+    DANNTrainer.from_checkpoint(tmp_path / "best_model.pt", device="cpu")    # weights_only=True load
+
+
+def test_small_target_domain_is_balanced_and_diagnostics_do_not_crash(domain_data):
+    from dann_ri.diagnostics import domain_classifier_auc
+    from dann_ri.trainer import balanced_domain_bce
+    dtr, dva, _ = domain_data
+    logits = torch.tensor([5.0] * 100 + [-5.0] * 2)   # 100 source rows, 2 target rows
+    # class-balanced: both halves weigh 0.5 regardless of their size
+    assert balanced_domain_bce(logits, 100).item() == pytest.approx(5.0067153, rel=1e-4)
+    tiny = DomainData(dtr.X_source, dtr.y_source, dtr.X_target[:8])
+    DANNTrainer(DANNConfig(max_epochs=1, batch_size=64, device="cpu", verbose=False), dtr.n_features).fit(tiny, dva)
+    assert math.isnan(domain_classifier_auc(dtr.X_source, dtr.X_target[:8])["auc"])
+
+
+def test_categorical_labels_do_not_depend_on_dtype():
+    fit_df = pd.DataFrame({"x": [1.0, 2.0, 3.0, 4.0], "c": [1.0, 2.0, np.nan, 2.0]})   # float codes (NaN present)
+    pre = TabularPreprocessor(["x"], ["c"], min_category_frequency=0.0).fit(fit_df)
+    score_df = pd.DataFrame({"x": [1.0, 2.0], "c": pd.array([1, 2], dtype="int64")})  # int codes at scoring
+    X = pre.transform(score_df)
+    assert X[0, pre.feature_names_.index("c=1")] == 1.0 and X[1, pre.feature_names_.index("c=2")] == 1.0
+    assert X[:, pre.feature_names_.index("c=__OTHER__")].sum() == 0
+
+
+def test_missing_indicator_counts_coerced_placeholders():
+    df = pd.DataFrame({"x": ["1", "2", "n/a", "4"]})
+    pre = TabularPreprocessor(["x"]).fit(df)
+    X = pre.transform(df)
+    assert X[2, pre.feature_names_.index("x__missing")] == 1.0 and X[:, 1].sum() == 1.0
+
+
+def test_min_delta_does_not_change_best_model_selection(domain_data):
+    dtr, dva, _ = domain_data
+    cfg = DANNConfig(max_epochs=6, batch_size=64, device="cpu", verbose=False, early_stopping_min_delta=1e9,
+                     early_stopping_patience=100)
+    tr = DANNTrainer(cfg, dtr.n_features)
+    hist = tr.fit(dtr, dva)
+    assert tr.best_epoch == int(hist.loc[hist.val_rmse.idxmin(), "epoch"])
+
+
+def test_divergence_handling(domain_data):
+    from dann_ri import TrainingDivergedError
+    dtr, dva, _ = domain_data
+    small = DomainData(dtr.X_source[:300], dtr.y_source[:300], dtr.X_target[:300])   # 1 step per epoch
+    cfg = DANNConfig(max_epochs=3, optimizer="sgd", lr=1e8, grad_clip_norm=None, batch_size=256, device="cpu",
+                     verbose=False, min_epochs=2)
+    tr = DANNTrainer(cfg, dtr.n_features)
+    with pytest.raises(TrainingDivergedError):
+        tr.fit(small, dva)
+    assert tr.diverged
+
+
+def test_best_config_keeps_per_epoch_checkpoints(domain_data, tmp_path):
+    optuna = pytest.importorskip("optuna")
+    from dann_ri.tuning import SearchSpace, best_config_from_study, run_hyperparameter_search
+    optuna.logging.set_verbosity(optuna.logging.WARNING)
+    dtr, dva, _ = domain_data
+    space = SearchSpace(n_feature_layers=(1, 1), feature_width=(16,), representation_dim=(8,),
+                        regressor_width=(8,), domain_width=(8,), batch_size=(64,), losses=("mse",))
+    study = run_hyperparameter_search(dtr, dva, DANNConfig(max_epochs=1, device="cpu", verbose=False), space,
+                                      n_trials=1, output_dir=tmp_path, save_trial_checkpoints=False,
+                                      compute_domain_auc=False)
+    assert not (tmp_path / "trial_000" / "checkpoints" / "epoch_001.pt").exists()
+    assert best_config_from_study(study).save_every_epoch is True

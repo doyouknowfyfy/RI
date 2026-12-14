@@ -7,6 +7,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Optional, Tuple, Union
 
+import numpy as np
+
 VALID_LOSSES = ("mse", "tweedie")
 VALID_NORMS = ("layer", "batch", "none")
 VALID_MONITORS = ("val_rmse", "val_mae", "val_task_loss", "val_rmse_iw", "val_mae_iw")
@@ -60,7 +62,7 @@ class DANNConfig:
     monitor: str = "val_rmse"      # metric used for best-model selection and early stopping
                                    # ("val_rmse_iw" = importance-weighted RMSE, needs val.w_source)
     early_stopping_patience: int = 10
-    early_stopping_min_delta: float = 0.0
+    early_stopping_min_delta: float = 0.0   # only resets patience; the best model is always the lowest score
     min_epochs: int = 0            # no early stop (and no best-model selection) before this epoch
 
     # ---------------- runtime ----------------
@@ -74,6 +76,11 @@ class DANNConfig:
     verbose: bool = True
 
     def __post_init__(self) -> None:
+        # numpy scalars (e.g. values read from a pandas row) break json and torch.load(weights_only=True)
+        for f in dataclasses.fields(self):
+            v = getattr(self, f.name)
+            if isinstance(v, np.generic):
+                setattr(self, f.name, v.item())
         self.feature_hidden_dims = tuple(int(d) for d in self.feature_hidden_dims)
         self.regressor_hidden_dims = tuple(int(d) for d in self.regressor_hidden_dims)
         self.domain_hidden_dims = tuple(int(d) for d in self.domain_hidden_dims)
@@ -101,6 +108,10 @@ class DANNConfig:
             raise ValueError("dropout must be in [0, 1)")
         if self.batch_size < 2 or self.max_epochs < 1:
             raise ValueError("batch_size must be >= 2 and max_epochs >= 1")
+        if self.early_stopping_patience < 1:
+            raise ValueError("early_stopping_patience must be >= 1")
+        if self.early_stopping_min_delta < 0:
+            raise ValueError("early_stopping_min_delta must be >= 0")
         if not 0 <= self.min_epochs <= self.max_epochs:
             raise ValueError("min_epochs must be in [0, max_epochs]")
 

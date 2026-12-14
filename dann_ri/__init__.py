@@ -10,7 +10,7 @@ from .diagnostics import (DensityRatioModel, domain_classifier_auc, domain_leaka
 from .losses import RegressionLoss, tweedie_deviance_from_log_mu
 from .metrics import mae, mean_tweedie_deviance, regression_report, rmse
 from .model import DANNRegressor, GradientReversal, grad_reverse
-from .trainer import DANNTrainer, dann_lambda, dann_lr
+from .trainer import DANNTrainer, TrainingDivergedError, dann_lambda, dann_lr
 from .utils import describe_device, resolve_device, set_seed
 
 __all__ = [
@@ -20,7 +20,7 @@ __all__ = [
     "RegressionLoss", "tweedie_deviance_from_log_mu",
     "mae", "mean_tweedie_deviance", "regression_report", "rmse",
     "DANNRegressor", "GradientReversal", "grad_reverse",
-    "DANNTrainer", "dann_lambda", "dann_lr",
+    "DANNTrainer", "TrainingDivergedError", "dann_lambda", "dann_lr",
     "describe_device", "resolve_device", "set_seed",
 ]
 __version__ = "0.1.0"

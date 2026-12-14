@@ -69,7 +69,7 @@ def domain_classifier_auc(X_source: np.ndarray, X_target: np.ndarray, model: str
     n = min(len(X_source), len(X_target))
     if max_rows_per_domain:
         n = min(n, max_rows_per_domain)
-    if n < 2 * n_splits:
+    if n < max(10, 2 * n_splits):   # too few rows per domain for a cross-validated estimate
         return {"auc": float("nan"), "accuracy": float("nan"), "pad": float("nan"),
                 "scores": np.array([]), "labels": np.array([])}
     xs = X_source[rng.choice(len(X_source), n, replace=False)]
@@ -78,7 +78,7 @@ def domain_classifier_auc(X_source: np.ndarray, X_target: np.ndarray, model: str
     y = np.r_[np.zeros(n), np.ones(n)].astype(int)
     if model == "hgb":
         clf = HistGradientBoostingClassifier(max_iter=200, learning_rate=0.1, max_leaf_nodes=31,
-                                             early_stopping=True, random_state=seed)
+                                             early_stopping="auto", random_state=seed)
     elif model == "logistic":
         clf = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
     else:
@@ -115,11 +115,13 @@ class DensityRatioModel:
         self.seed = seed
 
     def fit(self, X_source: np.ndarray, X_target: np.ndarray) -> "DensityRatioModel":
+        if min(len(X_source), len(X_target)) < 20:
+            raise ValueError("need at least 20 approved and 20 rejected rows to estimate importance weights")
         X = np.vstack([X_source, X_target])
         y = np.r_[np.zeros(len(X_source)), np.ones(len(X_target))].astype(int)
         if self.model == "hgb":
             self.clf_ = HistGradientBoostingClassifier(max_iter=300, learning_rate=0.05, max_leaf_nodes=31,
-                                                       early_stopping=True, random_state=self.seed)
+                                                       early_stopping="auto", random_state=self.seed)
         elif self.model == "logistic":
             self.clf_ = make_pipeline(StandardScaler(), LogisticRegression(max_iter=2000))
         else:
@@ -136,9 +138,28 @@ class DensityRatioModel:
         return p / (1 - p) * self.prior_ratio_
 
     def weights(self, X_source: np.ndarray) -> np.ndarray:
+        """Weights for rows the classifier was NOT fit on (e.g. the validation split)."""
         w = self._raw_weights(X_source)
         if self.clip_value_ is not None:
             w = np.minimum(w, self.clip_value_)
+        return (w / w.mean()).astype(np.float32)
+
+    def cross_fit_weights(self, X_source: np.ndarray, X_target: np.ndarray, n_splits: int = 5) -> np.ndarray:
+        """Out-of-fold weights for the rows used to fit (e.g. the training split).
+
+        In-sample weights from a flexible classifier are over-confident (too
+        extreme); here each approved row is weighted by a model that did not see it.
+        """
+        rng = np.random.default_rng(self.seed)
+        fold_s = rng.integers(0, n_splits, len(X_source))
+        fold_t = rng.integers(0, n_splits, len(X_target))
+        w = np.empty(len(X_source))
+        for k in range(n_splits):
+            m = DensityRatioModel(self.model, clip_quantile=None, seed=self.seed)
+            m.fit(X_source[fold_s != k], X_target[fold_t != k])
+            w[fold_s == k] = m._raw_weights(X_source[fold_s == k])
+        if self.clip_quantile:
+            w = np.minimum(w, np.quantile(w, self.clip_quantile))
         return (w / w.mean()).astype(np.float32)
 
 

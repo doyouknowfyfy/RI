@@ -32,7 +32,7 @@ import torch
 from .config import DANNConfig
 from .data import DomainData
 from .diagnostics import domain_classifier_auc
-from .trainer import DANNTrainer
+from .trainer import DANNTrainer, TrainingDivergedError
 
 PathLike = Union[str, Path]
 OBJECTIVES = ("val_rmse", "val_rmse_domain_penalized")
@@ -81,11 +81,15 @@ class SearchSpace:
 
 
 def _domain_penalty_auc(trainer: DANNTrainer, val: DomainData, seed: int) -> float:
+    """Probe AUC of the learned representation on validation rows (NaN if it cannot be computed)."""
     if len(val.X_target) == 0:
         return float("nan")
-    zs = trainer.extract_features(val.X_source)
-    zt = trainer.extract_features(val.X_target)
-    return float(domain_classifier_auc(zs, zt, model="hgb", seed=seed)["auc"])
+    try:
+        zs = trainer.extract_features(val.X_source)
+        zt = trainer.extract_features(val.X_target)
+        return float(domain_classifier_auc(zs, zt, model="hgb", seed=seed)["auc"])
+    except ValueError:
+        return float("nan")
 
 
 def run_hyperparameter_search(
@@ -114,6 +118,9 @@ def run_hyperparameter_search(
     """
     if objective not in OBJECTIVES:
         raise ValueError(f"objective must be one of {OBJECTIVES}")
+    if base_config.monitor == "val_task_loss":
+        raise ValueError("monitor='val_task_loss' is not comparable across trials (MSE vs Tweedie deviances "
+                         "at different powers); use 'val_rmse' (default) or 'val_mae'")
     search_space = search_space or SearchSpace()
     output_dir = Path(output_dir)
     output_dir.mkdir(parents=True, exist_ok=True)
@@ -128,13 +135,20 @@ def run_hyperparameter_search(
     )
 
     def _objective(trial: optuna.Trial) -> float:
-        cfg = search_space.suggest(trial, base_config).replace(save_every_epoch=save_trial_checkpoints)
+        cfg = search_space.suggest(trial, base_config)
+        # store the config *before* the trial-only checkpoint setting, so that the retrained
+        # best model keeps the base config's save_every_epoch (per-epoch checkpoints)
         trial.set_user_attr("config", cfg.to_dict())
-        trainer = DANNTrainer(cfg, train.n_features, output_dir / f"trial_{trial.number:03d}")
+        trainer = DANNTrainer(cfg.replace(save_every_epoch=save_trial_checkpoints), train.n_features,
+                              output_dir / f"trial_{trial.number:03d}")
         try:
-            trainer.fit(train, val, trial=trial)
-            if trainer.diverged or trainer.best_epoch is None:
-                raise optuna.TrialPruned("training diverged")
+            try:
+                trainer.fit(train, val, trial=trial)
+            except TrainingDivergedError as e:
+                raise optuna.TrialPruned(str(e))
+            if trainer.best_epoch is None:
+                raise optuna.TrialPruned("no usable epoch")
+            trial.set_user_attr("diverged", bool(trainer.diverged))
             best = trainer.history.loc[trainer.history.epoch == trainer.best_epoch].iloc[0]
             for k in ("val_rmse", "val_mae", "val_rmse_iw", "val_mae_iw", "train_rmse", "train_mae",
                       "val_domain_auc", "val_pred_mean_approved", "val_pred_mean_rejected"):
