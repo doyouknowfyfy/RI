@@ -44,6 +44,42 @@ DEFAULT_FIXED_PARAMS: dict[str, Any] = {
 
 DataLoader = Callable[[], tuple[Any, Any, Any, Any]]
 
+# Tweedie (log link) vs MSE: with target scale U, the gradient G ~ U^(2-p)/U-units and the
+# hessian H ~ U^(2-p), while for MSE G ~ U and H ~ 1. Each regulariser is compared with one
+# of them, so an MSE range is moved to the Tweedie scale by multiplying it by U^k(p):
+#   reg_lambda, min_child_weight  (vs H)          k = 2 - p
+#   reg_alpha                     (vs G)          k = 1 - p
+#   gamma                         (gain ~ G^2/H)  k = -p
+# max_delta_step is not scaled: it caps the leaf value, which is in log(mu) units for
+# Tweedie, so it gets its own range (about 0.3-1, or 0 for off).
+TWEEDIE_SCALE_EXPONENTS: dict[str, Callable[[float], float]] = {
+    "reg_lambda": lambda p: 2 - p,
+    "min_child_weight": lambda p: 2 - p,
+    "reg_alpha": lambda p: 1 - p,
+    "gamma": lambda p: -p,
+}
+TWEEDIE_MAX_DELTA_STEP: tuple[float, float] = (0.3, 1.0)
+
+
+def tweedie_scaled_ranges(
+    search_space: dict[str, SpaceEntry],
+    target_scale: float,
+    powers: Sequence[float] = (1.1, 1.3, 1.5, 1.7, 1.9),
+    max_delta_step: tuple[float, float] | None = TWEEDIE_MAX_DELTA_STEP,
+) -> pd.DataFrame:
+    """Effective XGBoost search range of each scaled parameter for a few Tweedie powers."""
+    rows = []
+    for p in powers:
+        for name, k in TWEEDIE_SCALE_EXPONENTS.items():
+            if name in search_space:
+                _, low, high, _ = search_space[name]
+                f = target_scale ** k(p)
+                rows.append({"p": p, "param": name, "multiplier U^k": f, "low": low * f, "high": high * f})
+        if "max_delta_step" in search_space:
+            low, high = max_delta_step if max_delta_step else (0.0, 0.0)
+            rows.append({"p": p, "param": "max_delta_step", "multiplier U^k": float("nan"), "low": low, "high": high})
+    return pd.DataFrame(rows).set_index(["p", "param"])
+
 
 def tpe_gamma(n: int, fraction: float = 0.1, max_n: int = 25) -> int:
     """Number of trials TPE treats as "good": min(ceil(fraction * n), max_n)."""
@@ -70,9 +106,20 @@ class XGBOptunaTuner:
     """Bayesian (TPE) multi-objective tuning for one loss function.
 
     Objectives (both minimised):
-      1. the loss metric on the validation set at the best iteration
-         (rmse for MSE, mphe for Huber, tweedie-nloglik@p for Tweedie), and
+      1. ``opt_metric`` on the validation set at the best iteration. Default: the loss
+         metric (rmse for MSE, mphe for Huber); for Tweedie, ``rmse``, because
+         tweedie-nloglik@p values for different p are not comparable.
       2. overfit index = |valid - train| / |train| of that same metric.
+    Training and early stopping always use the loss itself (e.g. tweedie-nloglik@p).
+
+    Tweedie with ``scale_tweedie_space=True`` (default): ``search_space`` holds MSE-scale
+    ranges. Each trial samples p and, for reg_lambda / min_child_weight / reg_alpha /
+    gamma, a value ``<name>_mse`` in its MSE range, then trains with
+    ``<name>_mse * U^k(p)`` (see ``TWEEDIE_SCALE_EXPONENTS``), where U is the target scale
+    (``target_scale``, default mean of y_train; stored in the study). max_delta_step is
+    searched in ``tweedie_max_delta_step`` (default 0.3-1; ``None`` fixes it at 0 = off).
+    The values actually used are in each trial's ``xgb_<name>`` user attributes and in
+    its metrics.json.
 
     Every trial is committed to a SQLite study (``<output_dir>/<study_name>/study.db``)
     as soon as it finishes, and its booster + metrics are written to
@@ -121,6 +168,9 @@ class XGBOptunaTuner:
         storage: str | optuna.storages.BaseStorage | None = None,
         sync_db: bool | None = None,
         local_db_dir: str | Path | None = None,
+        scale_tweedie_space: bool = True,
+        target_scale: float | None = None,
+        tweedie_max_delta_step: tuple[float, float] | None = TWEEDIE_MAX_DELTA_STEP,
     ):
         self.client = client
         self.data_loader = data_loader
@@ -150,7 +200,12 @@ class XGBOptunaTuner:
         self.num_boost_round = num_boost_round
         self.early_stopping_rounds = early_stopping_rounds
         self.eval_metrics = tuple(eval_metrics)
+        if opt_metric is None and self.loss.name == "tweedie":
+            opt_metric = "rmse"  # comparable across different Tweedie powers
         self.opt_metric = opt_metric  # None -> the loss metric
+        self.scale_tweedie = scale_tweedie_space and self.loss.name == "tweedie"
+        self.tweedie_max_delta_step = tweedie_max_delta_step
+        self._target_scale = target_scale
         self.n_startup_trials = n_startup_trials
         self.gamma = gamma or functools.partial(tpe_gamma, fraction=gamma_fraction, max_n=gamma_max)
         self.multivariate = multivariate
@@ -206,8 +261,21 @@ class XGBOptunaTuner:
                 f"Study {self.study_name!r} was created for loss {prev_loss!r}, not "
                 f"{self.loss.name!r}. Use a different study_name."
             )
-        study.set_user_attr("loss", self.loss.name)
-        study.set_user_attr("opt_metric", self.opt_metric or "loss_metric")
+        opt_metric = self.opt_metric or "loss_metric"
+        for key, value in (("opt_metric", opt_metric), ("tweedie_scaled_space", self.scale_tweedie)):
+            prev = study.user_attrs.get(key)
+            if prev is not None and prev != value and len(study.trials):
+                raise ValueError(
+                    f"Study {self.study_name!r} was run with {key}={prev!r}, not {value!r}; its "
+                    f"trials are not comparable. Use a different study_name."
+                )
+            study.set_user_attr(key, value)
+        if self.scale_tweedie:
+            stored = study.user_attrs.get("target_scale")
+            if stored is not None:
+                if self._target_scale is not None and not math.isclose(stored, self._target_scale):
+                    self._log(f"[warn] using the study's target_scale={stored:.6g}, not {self._target_scale:.6g}")
+                self._target_scale = stored
         study.set_metric_names([self.opt_metric or "loss_metric", "overfit_index"])
         study.sampler = self._make_sampler(len(study.trials))
         self.study = study
@@ -246,17 +314,52 @@ class XGBOptunaTuner:
             self._log(f"[recover] re-queued params of failed trial {t.number} (retry {n_retry + 1})")
 
     # ------------------------------------------------------------- objective
+    def target_scale(self) -> float:
+        """U for the Tweedie range scaling: given, stored in the study, or mean(y_train)."""
+        if self._target_scale is None:
+            (_, y_train, _, _), _ = self._ensure_data()
+            self._target_scale = float(y_train.mean().compute())
+            self._log(f"[tweedie] target scale U = mean(y_train) = {self._target_scale:.6g}")
+        if self.study is not None and "target_scale" not in self.study.user_attrs:
+            self.study.set_user_attr("target_scale", self._target_scale)
+        return self._target_scale
+
+    @staticmethod
+    def _suggest_one(trial: optuna.Trial, name: str, entry: SpaceEntry):
+        kind, low, high, opts = entry
+        if kind == "int":
+            return trial.suggest_int(name, int(low), int(high), **opts)
+        if kind == "float":
+            return trial.suggest_float(name, low, high, **opts)
+        raise ValueError(f"Unknown search-space kind {kind!r} for {name!r}")
+
     def _suggest(self, trial: optuna.Trial) -> dict[str, Any]:
         params = dict(self.fixed_params)
-        for name, (kind, low, high, opts) in self.search_space.items():
-            if kind == "int":
-                params[name] = trial.suggest_int(name, int(low), int(high), **opts)
-            elif kind == "float":
-                params[name] = trial.suggest_float(name, low, high, **opts)
+        space = dict(self.search_space)
+        if "tweedie_variance_power" in space:  # first: the scaled ranges depend on p
+            p = self._suggest_one(trial, "tweedie_variance_power", space.pop("tweedie_variance_power"))
+            params["tweedie_variance_power"] = round(p, 4)
+
+        for name, entry in space.items():
+            if self.scale_tweedie and name in TWEEDIE_SCALE_EXPONENTS:
+                # Sample in the (fixed) MSE range so TPE sees one search space for every p,
+                # then move the value to the Tweedie scale for this trial's p.
+                base = self._suggest_one(trial, f"{name}_mse", entry)
+                k = TWEEDIE_SCALE_EXPONENTS[name](params["tweedie_variance_power"])
+                params[name] = base * self.target_scale() ** k
+            elif self.scale_tweedie and name == "max_delta_step":
+                if self.tweedie_max_delta_step is None:
+                    params[name] = 0.0
+                else:
+                    params[name] = trial.suggest_float(name, *self.tweedie_max_delta_step)
             else:
-                raise ValueError(f"Unknown search-space kind {kind!r} for {name!r}")
-        if "tweedie_variance_power" in params:
-            params["tweedie_variance_power"] = round(params["tweedie_variance_power"], 4)
+                params[name] = self._suggest_one(trial, name, entry)
+
+        if self.scale_tweedie:
+            trial.set_user_attr("target_scale", self.target_scale())
+            for name in (*TWEEDIE_SCALE_EXPONENTS, "max_delta_step"):
+                if name in params:
+                    trial.set_user_attr(f"xgb_{name}", params[name])
         return params
 
     def _objective(self, trial: optuna.Trial) -> tuple[float, float]:
@@ -389,8 +492,12 @@ class XGBOptunaTuner:
         return booster
 
     def pareto_front(self) -> pd.DataFrame:
+        """Pareto trials: objectives, sampled params and (Tweedie-scaled) values used."""
         rows = [
-            {"trial": t.number, "loss": t.values[0], "overfit_index": t.values[1], **t.params}
+            {
+                "trial": t.number, "loss": t.values[0], "overfit_index": t.values[1], **t.params,
+                **{k: v for k, v in t.user_attrs.items() if k.startswith("xgb_")},
+            }
             for t in self.study.best_trials
         ]
         return pd.DataFrame(rows).sort_values("loss").reset_index(drop=True)
@@ -410,7 +517,10 @@ class XGBOptunaTuner:
             print(f"overfit index    : {trial.values[1]:.4f}")
             print(f"best_iteration   : {res.best_iteration}  ({res.train_seconds:.1f}s)")
             print(f"booster          : {res.booster_path}")
-            print("params           :", json.dumps(trial.params, default=float))
+            print("sampled params   :", json.dumps(trial.params, default=float))
+            if self.scale_tweedie:
+                used = {k: res.params[k] for k in self.search_space if k in res.params}
+                print(f"xgboost params   : {json.dumps(used, default=float)}  (U={self.target_scale():.6g})")
             print(table.to_string(float_format=lambda v: f"{v:.6g}"))
         return table
 

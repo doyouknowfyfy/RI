@@ -178,3 +178,70 @@ def test_fit_final_model(client, loader, tmp_path):
 
     out = save_model_bundle(booster, res, tmp_path / "model", {"loss": best["loss"]})
     assert {f.name for f in out.iterdir()} == {"booster.ubj", "metrics.json", "model_card.json"}
+
+
+def test_tweedie_scaled_space_and_rmse_selection(client, loader, tmp_path):
+    """Tweedie: MSE-range samples are scaled by U^k(p); trials are compared on RMSE."""
+    import math
+
+    from xgb_optuna_gpu.tuner import TWEEDIE_SCALE_EXPONENTS, tweedie_scaled_ranges
+
+    t = _tuner(client, loader, tmp_path, "tweedie")
+    assert t.opt_metric == "rmse"
+    t.optimize(n_trials=3)
+
+    _, y_tr, _, _ = loader()
+    U = float(y_tr.mean().compute())
+    assert math.isclose(t.study.user_attrs["target_scale"], U, rel_tol=1e-6)
+    assert t.study.user_attrs["opt_metric"] == "rmse"
+
+    for tr in t.study.get_trials(states=(TrialState.COMPLETE,)):
+        p = tr.params["tweedie_variance_power"]
+        used = t.trial_result(tr).params  # what XGBoost was trained with
+        for name, k in TWEEDIE_SCALE_EXPONENTS.items():
+            assert name not in tr.params  # Optuna only sees the MSE-scale value
+            expected = tr.params[f"{name}_mse"] * U ** k(p)
+            assert math.isclose(used[name], expected, rel_tol=1e-9)
+            assert math.isclose(tr.user_attrs[f"xgb_{name}"], expected, rel_tol=1e-9)
+        assert 0.3 <= used["max_delta_step"] <= 1.0
+        assert used["eval_metric"][-1].startswith("tweedie-nloglik@")  # still early-stops on Tweedie
+        assert math.isclose(tr.values[0], tr.user_attrs["valid_rmse"])  # objective 1 = valid RMSE
+        assert math.isclose(tr.values[1], abs(tr.user_attrs["valid_rmse"] - tr.user_attrs["train_rmse"])
+                            / tr.user_attrs["train_rmse"])
+
+    pf = t.pareto_front()
+    assert {"reg_lambda_mse", "xgb_reg_lambda", "xgb_max_delta_step"} <= set(pf.columns)
+    ranges = tweedie_scaled_ranges(t.search_space, U, powers=(1.5,))
+    assert math.isclose(ranges.loc[(1.5, "gamma"), "low"], t.search_space["gamma"][1] * U ** -1.5)
+
+    # Resume with a different target_scale: the study's stored U wins.
+    t2 = _tuner(client, loader, tmp_path, "tweedie", target_scale=123.0)
+    t2.optimize(n_trials=4)
+    assert math.isclose(t2.target_scale(), U, rel_tol=1e-6)
+
+    # A study run with another objective metric is refused instead of mixing trials.
+    with pytest.raises(ValueError, match="opt_metric"):
+        _tuner(client, loader, tmp_path, "tweedie", opt_metric="mae").load_study()
+
+
+def test_tweedie_unscaled_option(client, loader, tmp_path):
+    t = _tuner(client, loader, tmp_path, "tweedie", scale_tweedie_space=False)
+    t.optimize(n_trials=2)
+    tr = t.study.get_trials(states=(TrialState.COMPLETE,))[0]
+    assert "reg_lambda" in tr.params and "reg_lambda_mse" not in tr.params
+    assert tr.params["reg_lambda"] == t.trial_result(tr).params["reg_lambda"]
+
+
+def test_load_tuned_params_uses_study_metric(client, loader, tmp_path):
+    """For a Tweedie study compared on RMSE, the reported overfit index is the RMSE one."""
+    import math
+
+    from xgb_optuna_gpu import load_tuned_params
+
+    t = _tuner(client, loader, tmp_path, "tweedie")
+    t.optimize(n_trials=2)
+    best = t.best_trial()
+    tuned = load_tuned_params(t.study_dir, max_overfit=t.max_overfit)
+    assert tuned["trial"] == best.number and tuned["objective_metric"] == "rmse"
+    assert math.isclose(tuned["overfit_index"], best.values[1])
+    assert math.isclose(tuned["params"]["reg_lambda"], best.user_attrs["xgb_reg_lambda"])

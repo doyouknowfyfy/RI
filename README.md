@@ -30,9 +30,9 @@ tests/test_smoke.py                   CPU tests (losses, resume after crash / GP
 | Eval metrics | `["rmse", "mae", "mphe"]` + the loss metric, which goes last |
 | Early stopping | 50 rounds on the loss metric on the validation set; booster truncated to the best iteration |
 | Saved per model | `booster.ubj` + `metrics.json` (params, train/valid metrics at best iteration, overfit index, avg target & avg prediction for train/valid, full history) |
-| Tuned | `max_depth, learning_rate, gamma, min_child_weight, max_delta_step, reg_alpha, reg_lambda` (ranges in `tuner.DEFAULT_SEARCH_SPACE`) |
+| Tuned | `max_depth, learning_rate, gamma, min_child_weight, max_delta_step, reg_alpha, reg_lambda` (ranges in `tuner.DEFAULT_SEARCH_SPACE`; for Tweedie scaled with `p`, see below) |
 | Sampler | `TPESampler(n_startup_trials=..., gamma=min(ceil(fraction*n), max))` |
-| Objectives | minimise (1) valid loss metric, (2) overfit index `|valid - train| / |train|` on the same metric |
+| Objectives | minimise (1) valid loss metric (RMSE for Tweedie), (2) overfit index `|valid - train| / |train|` on the same metric |
 | Persistence | SQLite study committed after each trial + `trials.csv` snapshot; re-run resumes (on Databricks volumes the DB runs on `/local_disk0` and is copied to the volume) |
 | Best model | lowest loss on the Pareto front with overfit ≤ `max_overfit` (otherwise lowest loss) |
 
@@ -86,8 +86,8 @@ To continue a saved study with your own objective, without the tuner:
 ```python
 from xgb_optuna_gpu import load_study_from_volume, save_study_to_volume
 
-volume_db = "/Volumes/main/ml/artifacts/optuna_runs/xgb_tweedie/study.db"
-study, local_db = load_study_from_volume("xgb_tweedie", volume_db)    # copy to /local_disk0, load, fix crashed trials
+volume_db = "/Volumes/main/ml/artifacts/optuna_runs/xgb_tweedie_scaled/study.db"
+study, local_db = load_study_from_volume("xgb_tweedie_scaled", volume_db)    # copy to /local_disk0, load, fix crashed trials
 study.sampler = optuna.samplers.TPESampler(n_startup_trials=15, seed=42 + len(study.trials))
 try:
     study.optimize(objective, n_trials=20, callbacks=[lambda st, tr: save_study_to_volume(local_db, volume_db)])
@@ -97,6 +97,32 @@ finally:
 
 Don't open `study.db` on the volume directly with `optuna.load_study`; you'll get the same error.
 Copy it to local disk first (`copy_study_to_local`).
+
+## Tweedie tuning
+
+Training and early stopping use the Tweedie loss (`tweedie-nloglik@p`). Optuna compares and selects trials on
+**RMSE**: `opt_metric` defaults to `"rmse"` for Tweedie, because the Tweedie likelihood is a different function
+for every `p`. Both objectives (valid RMSE and the RMSE overfit index) and the best-model choice use RMSE.
+
+The search ranges follow `p` (`scale_tweedie_space=True`, the default). With a log link, Tweedie's gradient G
+and hessian H are of order `U^(2-p)`, where U is the target scale (`target_scale`, default `mean(y_train)`).
+For MSE, G is of order U and H is 1. So each MSE range in `search_space` is multiplied by:
+
+| Parameter | Compared with | Multiply the MSE range by |
+|---|---|---|
+| `reg_lambda` | H | `U^(2−p)` |
+| `min_child_weight` | H | `U^(2−p)` |
+| `reg_alpha` | G | `U^(1−p)` |
+| `gamma` | gain ∝ G²/H | `U^(−p)` |
+| `max_delta_step` | leaf value | not scaled: the units are log μ, so it is searched in `tweedie_max_delta_step` = (0.3, 1.0); `None` = 0 (off) |
+
+Optuna samples `<name>_mse` in the fixed MSE range, and the tuner trains with `<name>_mse × U^k(p)`. TPE therefore
+sees the same search space for every `p`. The values XGBoost used are in each trial's `xgb_<name>` user attributes,
+in `trials.csv` and in `metrics.json`; `load_tuned_params` returns those. U is stored in the study so a resumed run
+uses the same value. `tweedie_scaled_ranges(DEFAULT_SEARCH_SPACE, U)` shows the effective ranges for a few `p`.
+
+A study made before this change (MSE ranges, compared on `tweedie-nloglik`) is refused rather than mixed with the
+new trials. Use a new `study_name`; the notebooks use `xgb_tweedie_scaled`.
 
 ## Fitting the final model
 
@@ -112,7 +138,7 @@ The notebook then reports metrics per split, a decile calibration table and plot
 
 ```python
 from xgb_optuna_gpu import load_tuned_params
-tuned = load_tuned_params("/Volumes/main/ml/artifacts/optuna_runs/xgb_tweedie", trial=None, max_overfit=0.1)
+tuned = load_tuned_params("/Volumes/main/ml/artifacts/optuna_runs/xgb_tweedie_scaled", trial=None, max_overfit=0.1)
 tuned["loss"], tuned["params"], tuned["best_iteration"]
 ```
 
@@ -120,9 +146,7 @@ tuned["loss"], tuned["params"], tuned["best_iteration"]
 
 * XGBoost has no `mph` metric. This code uses `mphe` (mean pseudo-Huber error), which is what XGBoost calls it.
 * `mphe` uses `huber_slope` (default 1.0). Set `huber_slope` to fit your target's scale.
-* `tweedie-nloglik@p` can be negative, so the overfit index divides by `|train|`. Its values also differ
-  between different `p`. If you want a scale that doesn't depend on `p` for the objectives, pass `opt_metric="rmse"` (training and early stopping still
-  use the Tweedie loss).
+* `tweedie-nloglik@p` can be negative, so the overfit index divides by `|train|` wherever it is used.
 * Use several files or row groups per split (at least one per GPU) so every GPU gets data.
 
 ## Tests
